@@ -10,7 +10,7 @@ No code was modified in this review. No ML deps on the review box (no `pip`, no 
 
 ---
 
-## 1. [QUICK WIN ~15min] The group split landed on 9 of 11 key targets — the 2 it skipped are the 2 with the *worst* entity duplication
+## 1. `[DONE 2026-12-01]` The group split landed on 9 of 11 key targets — the 2 it skipped are the 2 with the *worst* entity duplication
 
 `76fdd4e` did the hard part: `GROUP_COLS` (`nn/data_builder.py:438`), `groups` threaded
 through `get_X_y` (`:567`), `GroupShuffleSplit` in `train_model` (`nn/model.py:124-128`).

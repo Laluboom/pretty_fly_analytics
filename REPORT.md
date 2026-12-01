@@ -130,7 +130,8 @@ Classification targets are label-encoded and decoded back to readable names in o
 
 **Training config:**
 - Optimiser: Adam (lr=1e-3) + ReduceLROnPlateau (factor=0.5, patience=3, min_lr=1e-6)
-- Train/val split: 80/20 stratified (70/30 for sparse targets < 1,000 rows)
+- Train/val split: 80/20 stratified (70/30 for sparse targets < 1,000 rows), or
+  `GroupShuffleSplit` on `order_id`/`customer_id`/`variant_id` for targets in `GROUP_MAP`
 - Early stopping: patience=5, min_delta=1e-5, restores best weights
 - Reproducibility: seed=42 everywhere (torch, numpy, cuda)
 - Device: CUDA (auto-detected), falls back to CPU

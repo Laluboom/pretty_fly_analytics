@@ -499,6 +499,11 @@ GROUP_MAP = {
     "variant_return_rate":      "variant_id",
     "delivery_delay_days":      "variant_id",
     "city":                     "customer_id",
+    "damaged_in_transit":       "order_id",   # KEY_TARGETS[6] — order-grain label
+    "size_issue":               "order_id",   # KEY_TARGETS[7] — order-grain label
+    "has_ticket":               "order_id",   # 1,705 rows from 1,204 ticketed orders
+    "variant_price":            "variant_id", # per-variant constant
+    "landed_cost_per_unit_gbp": "variant_id", # per-variant constant
 }
 
 # B2: targets where most rows are structural zeros — filter to meaningful rows before training.
