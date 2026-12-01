@@ -1,82 +1,81 @@
-# Daily brief — pretty_fly_analytics (2026-11-10)
+# Daily brief — pretty_fly_analytics (2026-12-01)
 
 ## What I looked at
 
-All four modules in `nn/` end to end (`data_builder` 649 lines, `model` 229, `estimator`
-538, `evaluate` 450), `REPORT.md`, `TODO.md`, `README_nn.md`, `HOW_TO_USE.md`, and the raw
-data — `line_items`, `orders`, `customers`, `addresses`, `variants`, `email_events`,
-`inventory_movements`, `purchase_orders`, `po_line_items`, `refunds`, `support_tickets`,
-`support_messages.json`. No browser check — this is a CLI/ML project, nothing to serve.
-The review box still has no `pip` and no working `ensurepip`, so I recounted everything with
-the stdlib `csv`/`json` modules rather than guessing.
+Full read of all four `nn/` modules (1,903 lines), the git history since the last review,
+and `REPORT.md`'s claims about the split and the key targets. The interesting thing since
+2026-11-10 is that `76fdd4e` merged on 2026-11-20 — the group-split fix that was item 1 of
+the last review. So this review was mostly about whether that fix actually closed what it
+claimed to close. Not a web project, so no browser check. No ML deps on this box (no `pip`,
+no working `ensurepip`), so every number below was recounted from the raw CSV/JSON with the
+stdlib — `/tmp` scratch scripts, nothing written into the repo.
 
-Since the last review (2026-10-19), one of the five proposed tasks landed — `f31404b`, the
-four missing `LEAKAGE_MAP` keys. **The other four were never touched** and are carried
-forward.
+## What I found
 
-## The finding
+**The fix is good but half-applied, and the half it skipped is the worse half.** `76fdd4e`
+did the hard plumbing correctly: `GROUP_COLS`, `groups` threaded through `get_X_y`,
+`GroupShuffleSplit` in `train_model` (`nn/model.py:124-128`), all four call sites updated.
+What it got wrong is the lookup table. `GROUP_MAP` (`nn/data_builder.py:492-502`) has nine
+entries; `KEY_TARGETS` has eleven. The two missing are `damaged_in_transit` and
+`size_issue`, so `train_model` silently falls through to the `else` branch at `:129` and
+row-splits them exactly as before.
 
-Three consecutive reviews have now patched `LEAKAGE_MAP` by hand. This run I went looking
-for why the same class of bug keeps recurring, and the answer is one line up the stack:
-**`nn/model.py:124` splits rows, but the table's grain is the line item while every one of
-the 11 `KEY_TARGETS` is an attribute of a coarser entity** — an order, a customer, or a
-variant. Sibling rows from the same entity land on both sides of the split carrying an
-identical feature vector *and* an identical label.
+Those two are the worst possible ones to miss. Both are pure functions of `refund_reason`,
+which arrives on an `order_id` merge, so the label is an order-level constant — and
+`FILTER_MAP` restricts them to refund rows, which *concentrates* the duplication rather than
+diluting it. 5,843 refunded orders produce 10,025 rows, and only 3,016 of those orders are
+single-item, so **69.92% of the training rows have a sibling from the same order** — against
+the 49.88% on the full table that motivated the fix in the first place. I rebuilt the
+order-level feature vector these targets actually see after `LEAKAGE_MAP` drops its five
+columns: **all 5,843 refunded orders have a globally unique fingerprint**, 62.84% of val
+rows have their order in train, and the train label matches in 1,260/1,260 = 100% of cases.
+A pure lookup with no model and no training scores accuracy **0.9531**, precision **1.000**,
+recall 0.6357 on `damaged_in_transit` (all-zero baseline 0.8713), and 0.8489 / 1.000 /
+0.6393 on `size_issue` (baseline 0.5810).
 
-I measured it rather than asserting it. I rebuilt the exact order+customer-grain feature
-vector a `has_refund` run sees *after* the `LEAKAGE_MAP` drops — money columns, utm,
-discount, month/dow/hour, the six customer columns, city, postcode district, email
-aggregates. **49,791 of 49,793 orders have a globally unique fingerprint.** The primary key
-is fully reconstructable from surviving features. Simulating the same 80/20 split: 42.7% of
-val rows (5,974/13,991) have a byte-identical train sibling, and that sibling's label is
-correct in 5,974 of 5,974 cases. A pure lookup — no model, no training — scores
-**accuracy 0.9466, precision 1.000, recall 0.617** against a naive baseline of 0.8606. The
-published AUC is 0.8436.
+The part that makes this worth leading with: `REPORT.md:509-519` hangs a `⚠️ STALE` or
+leakage note on nearly every row of the summary table — and `:515` (`damaged_in_transit`,
+AUC 0.829) and `:516` (`size_issue`, ~0.75) carry nothing at all. The two numbers a reader
+would take as clean are the two with the channel still wide open. The same audit turns up
+three more ungrouped entries: `variant_price` and `landed_cost_per_unit_gbp` are per-variant
+constants with 100% variant overlap (13,992/13,992 val rows) and a lookup RMSE of exactly
+zero, and `has_ticket` is order-grain too.
 
-`variant_return_rate` is worse. It is a per-variant constant on a table with 645 variants
-and 69,956 rows, so **100%** of val rows have their variant in train, and the variant is
-uniquely identified by `(variant_price, weight_grams, inventory_quantity, option1, option2)`
-for all 645. A per-variant lookup gives **RMSE 0.000000, R² 1.000000**.
+Secondary: `REPORT.md:133` still says "80/20 stratified", which the merge made false —
+`GroupShuffleSplit` takes no `stratify` argument, and the `stratify` variable at
+`nn/model.py:113-116` is now dead on that path. That also quietly arms a latent crash:
+`make_plots`' classification branch mixes a class count derived from val targets
+(`nn/evaluate.py:78`) with `np.bincount(preds, minlength=n)` (`:321`), and
+`satisfaction_rating` is 539 rows over 5 classes (smallest = 22 tickets) split 70/30 with no
+stratification.
 
-This matters most for what `REPORT.md` is currently promising. Three sections are flagged
-"pending re-run" after the leakage fixes. **Those re-runs will not produce honest numbers** —
-the lookup channel is still wide open, and no column drop can close it. Only a grouped split
-can.
-
-## The second finding
-
-`python nn/evaluate.py --all` has never completed. `delivery_delay_days` is identically 0 on
-every row — all 21 purchase orders have `actual_delivery == expected_delivery`, so all 645
-variants get 0. It is `KEY_TARGETS[8]`, and `get_X_y` types it **binary** (not the
-"regression" `REPORT.md:517` claims) because `{0.0}.issubset({0,1,True,False})` is satisfied
-by a one-element set. So `--all` trains eight full models, then `roc_auc_score` raises
-`Only one class present in y_true` and the run dies before reaching `variant_return_rate` or
-`city`.
-
-The proof was already in the repo: the summary table at `REPORT.md:505` has figures for the
-first eight targets and `—` for exactly rows 9, 10 and 11. The command is documented in four
-places and has never run to the end. Same root cause as the known `quantity` and
-`n_escalations` crashes — this is just the first instance inside `KEY_TARGETS`.
+Everything carried forward from 2026-10-19 is still untouched and still verified: the
+final-epoch metric bug (`nn/model.py:181` vs `:219-233`) remains, so all 11 published
+numbers describe weights the run discarded; refund labels are still order-grain (41.7% of
+positives wrong); `--all` still dies at target 9 of 11 on the all-zero
+`delivery_delay_days`; `n_escalations` is still identically zero because the rule hunts a
+`human` sender that the JSON doesn't have (senders are customer/bot/**agent**).
 
 ## What I'm proposing
 
-1. **[BUG]** Switch the split to `GroupShuffleSplit` with a per-target group key. Three
-   touch points: keep `order_id`/`customer_id`/`variant_id` past
-   `nn/data_builder.py:426-431`, exclude them from `cat_cols`/`num_cols`, and return the
-   group key from `get_X_y` so it survives the `dropna` and `FILTER_MAP` filters. ~55 min.
-2. **[QUICK WIN ~15min]** Raise a clear `ValueError` on `nunique() < 2` in
-   `prepare_for_target`, and have the `--all` loop skip-and-continue. Smallest change that
-   produces visible progress: `--all` reaches all 11 targets for the first time.
-3. **[BUG]** Rebuild `all_preds`/`all_targets` after restoring `best_weights`
-   (`nn/model.py:212` vs `215-226`). Should land with #1, before any re-run. ~30 min.
-4. **[TEST]** The structural suite — now with a group guard as its first and most valuable
-   rule (zero train/val entity overlap per target; fails today at 42.7% and 100%). ~45 min.
-5. **[BUG]** Label `has_refund` at variant grain. Carried forward, still 41.7% of the
-   positive class mislabelled. ~45 min.
+The quick win is rank 1 for once, because it is both the cheapest and the most valuable
+thing available: **five lines added to `GROUP_MAP`**, plus the two-line `REPORT.md:133`
+correction. That closes a verified 100%-precision lookup on two published numbers for about
+fifteen minutes of work and one `py_compile`.
 
-## Read on health
+Then the three carried bugs in value order — restore-the-best-weights metric (~30 min),
+line-item refund labels (~45 min), and the `--all` single-value guard (~25 min).
 
-The code is well-written and the data loading is careful — that has not changed. The problem
-is that the *evaluation* has a structural flaw the code quality masks, and this run found its
-root rather than another symptom. Stop patching `LEAKAGE_MAP`, fix the split, add the test,
-withdraw the numbers. Do not build Phase 11.
+Rank 5 is the test, and item 1 is the argument for it. A careful, well-verified, correctly
+plumbed fix shipped with a nine-of-eleven lookup table and nothing caught it. The first
+assert is five lines, needs no data and no training — `set(KEY_TARGETS) <= set(GROUP_MAP)` —
+and it would have failed `76fdd4e` on the day it was written. Write that one first even if
+the rest of the file never happens.
+
+**Read on the repo:** honest and well-audited, and the audit trail here is genuinely better
+than most working repos get. The problem is throughput, not quality: one of five proposed
+tasks lands per cycle, items 2–5 have now been carried twice, and the one fix that did land
+left the two worst numbers in the report untouched. The dataset is static and the deadline
+is six months past, so there is no urgency — but if the goal is a report whose numbers can
+be quoted, the group-split completion plus the metric fix are the two that have to land
+before any re-run is worth the GPU time.

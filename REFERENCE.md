@@ -6,18 +6,18 @@ A universal tabular neural estimator over the **Pretty Fly** hackathon dataset
 (Wayflyer × Fin AI, London, 3–5 June 2026). Point it at any column in a ~76-column joined
 feature table and it trains a PyTorch MLP to predict that column from all the others, then
 reports permutation importance and — optionally — an LLM-written business recommendation.
-Last functional source commit 5 June 2026; since then only review notes and two leakage
-fixes (`43f7423`, `f31404b`). A finished demo, not an evolving system.
+Last *feature* commit 5 June 2026; since then only review notes and three leakage fixes
+(`43f7423`, `f31404b`, `76fdd4e`). A finished demo being audited, not an evolving system.
 
 ## Layout
 
 ```
 data/                 21 vendor CSVs + support_messages.json (~25 MB, committed)
 validate.py           vendor reconciliation validator, 20 rules — not a test of nn/
-nn/data_builder.py    21 files → one flat 69,956-row table (649 lines)
-nn/model.py           PrettyFlyNet: cat embeddings + 3-layer MLP; train loop (229)
-nn/estimator.py       CLI entry point; permutation importance; save/predict/LLM (538)
-nn/evaluate.py        full metric suites + 5-panel charts; 11 key targets (450)
+nn/data_builder.py    21 files → one flat 69,956-row table (677 lines)
+nn/model.py           PrettyFlyNet: cat embeddings + 3-layer MLP; train loop (236)
+nn/estimator.py       CLI entry point; permutation importance; save/predict/LLM (539)
+nn/evaluate.py        full metric suites + 5-panel charts; 11 key targets (451)
 ```
 
 `data_builder` joins line_items ← orders ← variants ← products ← customers, plus suppliers,
@@ -45,34 +45,36 @@ can be trained or re-measured there — re-runs need a machine with the deps.
 
 ## Current state — do not trust any published number
 
-`REPORT.md` covers 11 targets. Six verified defects mean most are wrong, all optimistic.
+`REPORT.md` covers 11 targets. Five verified defects mean most are wrong, all optimistic.
 
-- **The val split is row-level on a line-item table** (`nn/model.py:124`), but all 11
-  targets are order-, customer- or variant-level attributes. 49,791 of 49,793 orders have a
-  globally unique fingerprint in the *surviving* feature columns, so 42.7% of val rows have
-  a byte-identical train sibling with the identical label. A pure lookup — no model — gets
-  accuracy 0.9466 / precision 1.000 on `has_refund` vs a 0.8606 baseline. `variant_return_rate`
-  is worse: 100% variant overlap, lookup R² = 1.000. No `LEAKAGE_MAP` entry can close this;
-  only a `GroupShuffleSplit` can. **The three pending re-runs in `REPORT.md` are therefore
-  premature.**
-- **`nn/evaluate.py --all` has never finished.** `delivery_delay_days` is identically 0
-  (all 21 POs have `actual_delivery == expected_delivery`), gets typed binary by
-  `get_X_y` (`nn/data_builder.py:555`), trains fully, then `roc_auc_score`
-  (`nn/model.py:219`) raises. The summary table at `REPORT.md:505` shows `—` for exactly
-  targets 9, 10 and 11. Same bug kills `quantity` (all `1`) and `n_escalations`
-  (identically 0 — the rule looks for a `human` sender that does not exist).
-- **Column leakage on 4 of the 11 targets** — `LEAKAGE_MAP` (`nn/data_builder.py:451`) is
-  hand-maintained and keyed by target, and has drifted three times. `f31404b` added the
-  four missing keys; `REPORT.md:264` and `:290` still explained two perfect scores via the
-  wrong mechanism before that fix.
+- **The grain-leak fix is half-applied.** `76fdd4e` (merged 2026-11-20) added `GROUP_COLS`,
+  threaded `groups` through `get_X_y`, and switched `train_model` to `GroupShuffleSplit`
+  (`nn/model.py:124-128`) — but `GROUP_MAP` (`nn/data_builder.py:492`) covers only 9 of the
+  11 `KEY_TARGETS`. `damaged_in_transit` and `size_issue` still row-split. Both are
+  order-level constants, 69.92% of their 10,025 filtered rows have a same-order sibling, and
+  all 5,843 refunded orders are uniquely identified by surviving features — so a pure
+  lookup, no model, gets accuracy 0.9531 / precision 1.000 on `damaged_in_transit` (baseline
+  0.8713). `REPORT.md:515-516` publishes 0.829 and ~0.75 for exactly these two, with no
+  leakage banner. `variant_price`, `landed_cost_per_unit_gbp` and `has_ticket` are also
+  ungrouped.
+- **Metrics come from the final epoch, not the restored best checkpoint**
+  (`nn/model.py:219` vs `222-233`), so printed scores, the importance ranking and the
+  `--save_model` artefact describe three different sets of weights. Carried untouched since
+  2026-10-19.
 - **Refund labels are order-grain on a line-item table** (`:69`, `:356`): 10,025 rows
   marked refunded, only 5,850 line items were — 41.7% of positives wrong.
-- **Metrics come from the final epoch, not the restored best checkpoint**
-  (`nn/model.py:212` vs `215-226`), so printed scores, the importance ranking and the
-  `--save_model` artefact describe different weights.
+- **`nn/evaluate.py --all` has never finished.** `delivery_delay_days` is identically 0
+  (all 21 POs have `actual_delivery == expected_delivery`), gets typed binary by `get_X_y`
+  (`nn/data_builder.py:578`), trains fully, then `roc_auc_score` raises. `REPORT.md:505`
+  shows `—` for exactly targets 9, 10 and 11. Same bug kills `quantity` (all `1`) and
+  `n_escalations` (the rule looks for a `human` sender; the senders are
+  customer/bot/**agent**).
+- **Encoders and the scaler are still fit before the split** (`:537`, `:545`). `76fdd4e`
+  fixed where the split cuts, not when it happens.
 
-Evidence and fixes in `TODO.md`. `REPORT.md`, `SESSION_BRIEF.md` and `README_nn.md` all
-pre-date this review and still quote the affected figures.
+Evidence and fixes in `TODO.md`. `REPORT.md:133` ("80/20 stratified") predates the group
+split and is now wrong; `SESSION_BRIEF.md` and `README_nn.md` also pre-date this review and
+still quote the affected figures.
 
 No test suite, no CI. Dependencies unpinned, which matters because saved models pickle live
 sklearn `LabelEncoder` / `StandardScaler` objects (`nn/estimator.py:189`). `models/`,
