@@ -1,81 +1,97 @@
-# Daily brief — pretty_fly_analytics (2026-12-01)
+# Daily brief — pretty_fly_analytics (2026-12-20)
 
 ## What I looked at
 
-Full read of all four `nn/` modules (1,903 lines), the git history since the last review,
-and `REPORT.md`'s claims about the split and the key targets. The interesting thing since
-2026-11-10 is that `76fdd4e` merged on 2026-11-20 — the group-split fix that was item 1 of
-the last review. So this review was mostly about whether that fix actually closed what it
-claimed to close. Not a web project, so no browser check. No ML deps on this box (no `pip`,
-no working `ensurepip`), so every number below was recounted from the raw CSV/JSON with the
-stdlib — `/tmp` scratch scripts, nothing written into the repo.
+Full reads of all four modules in `nn/` (1,908 lines), the previous `TODO.md`, and the
+sections of `REPORT.md` that publish numbers. No ML deps on this box — no `pandas`, no
+`torch`, no `pip` — so every figure below was recounted from the raw CSV/JSON with the
+stdlib. Not a web project, so no browser check.
 
-## What I found
+Since the last review (2026-12-01), one commit of substance: `39d1348` / PR #7, merged
+2026-12-03, which added the five missing `GROUP_MAP` keys. That was proposed item 1 of 5.
+**Items 2 through 5 were again never touched.** Third cycle running where exactly one of five
+proposed tasks ships. That pattern is now the most important thing about this repo, and it
+shaped how I ranked this round: the quick win is a pure-markdown edit, and the test task
+dropped out of the top five entirely because three cycles of evidence say a test nobody can
+execute here does not get written.
 
-**The fix is good but half-applied, and the half it skipped is the worse half.** `76fdd4e`
-did the hard plumbing correctly: `GROUP_COLS`, `groups` threaded through `get_X_y`,
-`GroupShuffleSplit` in `train_model` (`nn/model.py:124-128`), all four call sites updated.
-What it got wrong is the lookup table. `GROUP_MAP` (`nn/data_builder.py:492-502`) has nine
-entries; `KEY_TARGETS` has eleven. The two missing are `damaged_in_transit` and
-`size_issue`, so `train_model` silently falls through to the `else` branch at `:129` and
-row-splits them exactly as before.
+## The finding
 
-Those two are the worst possible ones to miss. Both are pure functions of `refund_reason`,
-which arrives on an `order_id` merge, so the label is an order-level constant — and
-`FILTER_MAP` restricts them to refund rows, which *concentrates* the duplication rather than
-diluting it. 5,843 refunded orders produce 10,025 rows, and only 3,016 of those orders are
-single-item, so **69.92% of the training rows have a sibling from the same order** — against
-the 49.88% on the full table that motivated the fix in the first place. I rebuilt the
-order-level feature vector these targets actually see after `LEAKAGE_MAP` drops its five
-columns: **all 5,843 refunded orders have a globally unique fingerprint**, 62.84% of val
-rows have their order in train, and the train label matches in 1,260/1,260 = 100% of cases.
-A pure lookup with no model and no training scores accuracy **0.9531**, precision **1.000**,
-recall 0.6357 on `damaged_in_transit` (all-zero baseline 0.8713), and 0.8489 / 1.000 /
-0.6393 on `size_issue` (baseline 0.5810).
+`REPORT.md` §3.5 and §3.6 both carry a `⚠️ PENDING RE-RUN` banner on `resolved_by`
+(published Accuracy 1.000) and `resolution_time_minutes` (RMSE 315 min). The banners say the
+leak has been fixed in `LEAKAGE_MAP` and only a re-run with the deps installed is needed.
+**That re-run would still come back leaked.**
 
-The part that makes this worth leading with: `REPORT.md:509-519` hangs a `⚠️ STALE` or
-leakage note on nearly every row of the summary table — and `:515` (`damaged_in_transit`,
-AUC 0.829) and `:516` (`size_issue`, ~0.75) carry nothing at all. The two numbers a reader
-would take as clean are the two with the channel still wide open. The same audit turns up
-three more ungrouped entries: `variant_price` and `landed_cost_per_unit_gbp` are per-variant
-constants with 100% variant overlap (13,992/13,992 val rows) and a lookup RMSE of exactly
-zero, and `has_ticket` is order-grain too.
+`data/support_messages.json` has exactly two transcript shapes — `customer|bot|customer`
+(504 tickets, every one `resolved_by == "bot"`) and `customer|bot|customer|agent|customer`
+(700, every one `"human"`). So `customer_msg_count` is 2 ⟺ bot and 3 ⟺ human with zero
+exceptions, which `LEAKAGE_MAP` (`nn/data_builder.py:476-477`) correctly drops. But the real
+problem is one level up: **every per-ticket feature is an aggregate whose denominator is the
+class label**, and four of them are still in the feature set.
 
-Secondary: `REPORT.md:133` still says "80/20 stratified", which the merge made false —
-`GroupShuffleSplit` takes no `stratify` argument, and the `stratify` variable at
-`nn/model.py:113-116` is now dead on that path. That also quietly arms a latent crash:
-`make_plots`' classification branch mixes a class count derived from val targets
-(`nn/evaluate.py:78`) with `np.bincount(preds, minlength=n)` (`:321`), and
-`satisfaction_rating` is 539 rows over 5 classes (smallest = 22 tickets) split 70/30 with no
-stratification.
+The sharpest is `avg_customer_msg_length` (`:235-237`), `round(mean(len(body)), 1)`. Message
+lengths are integers, so a mean over 2 messages is exactly `x.0` or `x.5`, and a mean over 3
+is `x.0`, `x.3` or `x.7`. `x.5` is arithmetically unreachable for human tickets; `x.3` and
+`x.7` are unreachable for bot ones. Measured over all 1,204 tickets, the rule "tenths digit
+is 3 or 7 ⟹ human" — no model, no training, one column — scores accuracy **0.7865**,
+precision **1.0000** with 443 true positives and **zero** false positives, recall 0.6329,
+against a 0.5814 majority baseline. `pct_negative_msgs` has the same tell exactly (0.3333
+and 0.6667 need three messages, 0.5 needs two), and `avg_sentiment` / `min_sentiment` carry
+a weaker version. The leak lives inside a single row, so `GroupShuffleSplit` — the thing two
+cycles of work went into — cannot touch it. And it reaches `resolution_time_minutes` because
+`resolved_by` splits that target into non-overlapping ranges: bot `[5, 29]` minutes, human
+`[60, 1439]`, verified, no overlap.
 
-Everything carried forward from 2026-10-19 is still untouched and still verified: the
-final-epoch metric bug (`nn/model.py:181` vs `:219-233`) remains, so all 11 published
-numbers describe weights the run discarded; refund labels are still order-grain (41.7% of
-positives wrong); `--all` still dies at target 9 of 11 on the all-zero
-`delivery_delay_days`; `n_escalations` is still identically zero because the rule hunts a
-`human` sender that the JSON doesn't have (senders are customer/bot/**agent**).
+The fix I am proposing is not to drop the columns. `REPORT.md:370` notes `avg_sentiment` at
+rank 5 of `resolution_time_minutes` — "angrier tickets take longer to resolve" — which is
+the one plausibly real signal in §3.6, and deleting the column deletes it. Instead, compute
+every aggregate over a **fixed window of the first 2 customer messages** of each ticket, so
+the denominator is 2 for all 1,204 and the count tell disappears while the tone signal
+survives. ~40 minutes in two functions.
 
-## What I'm proposing
+## Also new, smaller
 
-The quick win is rank 1 for once, because it is both the cheapest and the most valuable
-thing available: **five lines added to `GROUP_MAP`**, plus the two-line `REPORT.md:133`
-correction. That closes a verified 100%-precision lookup on two published numbers for about
-fifteen minutes of work and one `py_compile`.
+`response_time_first_seconds` (`:247-258`) is identically **120.0** on all 1,204 tickets —
+one distinct value, both classes. The generator put every bot reply exactly 120 seconds after
+the opener. After `fillna(0)` it is literally `120 × has_ticket`. That makes it the fourth
+single-valued column, after `quantity` (all `1`), `n_escalations` (the rule looks for a
+`human` sender; the senders are customer/bot/**agent**) and `delivery_delay_days` (all 21 POs
+have `actual_delivery == expected_delivery`, which is what kills `--all` at target 9 of 11).
+Four dead columns, each occupying a feature slot and a permutation-importance iteration on
+every target, and one `nunique() >= 2` assert would catch all four. `SESSION_BRIEF.md:86`
+still lists `response_time_first_seconds` as a real feature.
 
-Then the three carried bugs in value order — restore-the-best-weights metric (~30 min),
-line-item refund labels (~45 min), and the `--all` single-value guard (~25 min).
+The quick win is documentation debt from the fix that *did* land. `39d1348` changed the code
+and updated the training-config line but never withdrew the numbers it invalidated:
+`REPORT.md:516-517` still publishes `damaged_in_transit` AUC 0.829 and `size_issue` ~0.75 as
+the **only** summary-table rows without a `⚠️ STALE` marker — and those are precisely the two
+targets that commit moved onto the group split. Separately, `REPORT.md:195` still opens with
+"**Interpretation:** Leakage-safe" directly beneath the `⚠️ Not leakage-free` banner at
+`:166`, with the two offending columns still listed as the top features two lines above.
+Fifteen minutes of markdown makes the report internally consistent for the first time in
+three cycles.
 
-Rank 5 is the test, and item 1 is the argument for it. A careful, well-verified, correctly
-plumbed fix shipped with a nine-of-eleven lookup table and nothing caught it. The first
-assert is five lines, needs no data and no training — `set(KEY_TARGETS) <= set(GROUP_MAP)` —
-and it would have failed `76fdd4e` on the day it was written. Write that one first even if
-the rest of the file never happens.
+## Carried forward, re-verified, still untouched
 
-**Read on the repo:** honest and well-audited, and the audit trail here is genuinely better
-than most working repos get. The problem is throughput, not quality: one of five proposed
-tasks lands per cycle, items 2–5 have now been carried twice, and the one fix that did land
-left the two worst numbers in the report untouched. The dataset is static and the deadline
-is six months past, so there is no urgency — but if the goal is a report whose numbers can
-be quoted, the group-split completion plus the metric fix are the two that have to land
-before any re-run is worth the GPU time.
+The metric bug is the one that should land first, because it taints the output of any re-run
+the other fixes unblock: `nn/model.py:219` restores `best_weights`, but `all_preds` /
+`all_targets` were last written at the top of the final epoch's validation block (`:181`), so
+the metric at `:222-233` describes the model that was discarded. Meanwhile
+`permutation_importance` and `--save_model` both use the restored weights. The printed
+number, the importance ranking and the shipped artefact describe three different models.
+Carried since 2026-10-19.
+
+Also still open and re-confirmed from the raw data: refund labels applied at order grain to a
+line-item table (5,843 refunds, every `refund_line_items` array of length exactly 1, 10,025
+line items marked refunded where only 5,850 were — 41.7% of positives wrong), and `--all`
+dying on `delivery_delay_days`.
+
+## Verdict
+
+Rigorously audited and unusually honest about its own defects — the `⚠️ STALE` banners
+throughout `REPORT.md` are the work of someone who wanted the record straight. But the audit
+has outrun the fixes for three cycles, and this round's finding is that the fix *queue* has a
+hole in it: `LEAKAGE_MAP` treated three symptoms of a seven-column denominator leak, so the
+two re-runs the report is waiting on would have produced new wrong numbers with a clean
+banner on top. Nothing here is unsalvageable; it needs one sitting with the deps installed
+that lands items 1, 2 and 4 together and re-runs once.
