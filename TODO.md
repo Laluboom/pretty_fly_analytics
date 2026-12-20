@@ -14,7 +14,7 @@ no `pip`), so every number below was recounted from the raw CSV/JSON with the st
 
 ---
 
-## 1. [BUG] The pending `resolved_by` re-run is still leaked — `avg_customer_msg_length` is a precision-1.000 lookup
+## 1. `[DONE 2026-12-20]` The pending `resolved_by` re-run is still leaked — `avg_customer_msg_length` is a precision-1.000 lookup
 
 `REPORT.md:285-289` correctly identified that `resolution_time_minutes`, `msg_count` and
 `customer_msg_count` are one-column lookups for `resolved_by`, and

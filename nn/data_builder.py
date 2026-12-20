@@ -232,8 +232,14 @@ def _load_support_message_features(raw):
 
         msg_count            = len(msgs)
         customer_msg_count   = len(customer_msgs)
+        # Fixed window: bot tickets have exactly 2 customer messages, human tickets have
+        # 3 — averaging over ALL of them made the denominator (2 vs 3) itself a perfect
+        # lookup for resolved_by (see LEAKAGE_MAP comment below). Every ticket has at
+        # least 2 customer messages, so averaging over the first 2 keeps the denominator
+        # constant and the resulting mean is no longer a proxy for the label.
+        window_msgs = customer_msgs[:2]
         avg_customer_msg_len = (
-            np.mean([len(m["body"]) for m in customer_msgs]) if customer_msgs else 0
+            np.mean([len(m["body"]) for m in window_msgs]) if window_msgs else 0
         )
 
         # Escalation = bot message immediately followed by a human message
@@ -290,7 +296,13 @@ def _load_support_sentiment_features(raw):
         if not customer_msgs:
             continue
 
-        scores = [sia.polarity_scores(m["body"])["compound"] for m in customer_msgs]
+        # Fixed window: same denominator-is-the-label issue as avg_customer_msg_length
+        # above — bot tickets have 2 customer messages, human tickets have 3, so a mean
+        # or fraction over ALL of them leaks resolved_by through the count. Score only
+        # the first 2 customer messages (every ticket has at least that many) so the
+        # denominator is constant and the tone signal survives without the leak.
+        window_msgs = customer_msgs[:2]
+        scores = [sia.polarity_scores(m["body"])["compound"] for m in window_msgs]
         rows.append({
             "ticket_id":          tid,
             "avg_sentiment":      round(float(np.mean(scores)), 4),
